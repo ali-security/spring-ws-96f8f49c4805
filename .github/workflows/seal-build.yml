@@ -1,0 +1,67 @@
+name: seal-build
+
+# Upstream Spring Web Services 4.0.x has no GitHub Actions CI (it builds on
+# Jenkins via ci/test.sh). This workflow mirrors ci/test.sh's baseline stage:
+# JDK 17, the Maven wrapper, `-Pjakarta-ee-10 clean dependency:list test -Dsort`,
+# extended to `install` so the spring-ws-core jar is produced. The
+# `convergence` profile (enforcer + duplicate-finder gates) is not activated.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml -B -Pjakarta-ee-10 -Dscan=false \
+              -pl spring-ws-core -am clean install -Dsort \
+              -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml -B -Pjakarta-ee-10 -Dscan=false \
+              -pl spring-ws-core -am clean dependency:list install -Dsort
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          for mod in ("spring-xml", "spring-ws-core"):
+              t = f = e = s = 0
+              skipped = []
+              for p in glob.glob(f"{mod}/target/surefire-reports/TEST-*.xml"):
+                  r = ET.parse(p).getroot()
+                  t += int(r.get("tests", 0)); f += int(r.get("failures", 0))
+                  e += int(r.get("errors", 0)); s += int(r.get("skipped", 0))
+                  for tc in r.iter("testcase"):
+                      sk = tc.find("skipped")
+                      if sk is not None:
+                          reason = sk.get("message") or (sk.text or "").strip() or "no message"
+                          skipped.append(f"{tc.get('classname')}.{tc.get('name')}: {reason}")
+              print(f"[{mod}] Tests run: {t}, Passed: {t - f - e - s}, Failures: {f}, Errors: {e}, Skipped: {s}")
+              for line in skipped:
+                  print(f"[{mod}] SKIPPED {line}")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-ws-core
+          path: spring-ws-core/target/spring-ws-core-*.jar
+          if-no-files-found: error
